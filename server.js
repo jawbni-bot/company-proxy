@@ -156,44 +156,59 @@ const server = http.createServer((req, res) => {
     let parsed;
     try { parsed = JSON.parse(body); } catch (e) { send(res, 400, { error: 'bad json' }); return; }
     delete parsed.key;
-    const payload = JSON.stringify(parsed);
 
-    const upstream = https.request({
-      hostname: 'generativelanguage.googleapis.com',
-      path: '/v1beta/models/' + model + ':generateContent',
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(payload),
-        'x-goog-api-key': KEY
-      },
-      timeout: 90000
-    }, (up) => {
-      const out = [];
-      up.on('data', (d) => out.push(d));
-      up.on('end', () => {
-        const text = Buffer.concat(out).toString('utf8');
-        const code = up.statusCode || 502;
-        if (code === 200) {
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Provider': 'gemini' });
-          res.end(text);
-          return;
-        }
-        fallback(parsed, (st, body, provider) => {
-          res.writeHead(st, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Provider': provider });
-          res.end(body);
-        });
+    function geminiCall(done) {
+      const payload = JSON.stringify(parsed);
+      const upstream = https.request({
+        hostname: 'generativelanguage.googleapis.com',
+        path: '/v1beta/models/' + model + ':generateContent',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payload),
+          'x-goog-api-key': KEY
+        },
+        timeout: 60000
+      }, (up) => {
+        const out = [];
+        up.on('data', (d) => out.push(d));
+        up.on('end', () => done(up.statusCode || 502, Buffer.concat(out).toString('utf8')));
       });
-    });
-    upstream.on('timeout', () => { upstream.destroy(new Error('timeout')); });
-    upstream.on('error', () => {
-      fallback(parsed, (st, body, provider) => {
-        res.writeHead(st, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Provider': provider });
-        res.end(body);
+      upstream.on('timeout', () => { upstream.destroy(new Error('timeout')); });
+      upstream.on('error', () => done(502, ''));
+      upstream.write(payload);
+      upstream.end();
+    }
+
+    function finish(st, bodyText, provider) {
+      res.writeHead(st, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Provider': provider });
+      res.end(bodyText);
+    }
+
+    function tryGemini() {
+      if (!KEY) { tryOpenRouter(); return; }
+      geminiCall((st, text) => {
+        if (st === 200) { finish(200, text, 'gemini'); return; }
+        tryOpenRouter();
       });
-    });
-    upstream.write(payload);
-    upstream.end();
+    }
+
+    function tryOpenRouter() {
+      if (!OR_KEY) { send(res, 503, { error: 'all providers busy' }); return; }
+      fallback(parsed, (st, text, provider) => {
+        if (st === 200) { finish(200, text, provider); return; }
+        send(res, 503, { error: 'all providers busy' });
+      });
+    }
+
+    if (GROQ_KEY) {
+      fallback(parsed, (st, text, provider) => {
+        if (st === 200) { finish(200, text, provider); return; }
+        tryGemini();
+      });
+      return;
+    }
+    tryGemini();
   });
 });
 
