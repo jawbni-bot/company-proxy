@@ -4,6 +4,10 @@ const http = require('http');
 const https = require('https');
 
 const KEY = process.env.GEMINI_KEY || '';
+const OR_KEY = process.env.OPENROUTER_KEY || '';
+const GROQ_KEY = process.env.GROQ_KEY || '';
+const OR_MODELS = ['google/gemma-4-31b-it:free', 'nvidia/nemotron-3-ultra-550b-a55b:free', 'nvidia/nemotron-3.5-lightning:free'];
+const GROQ_MODELS = ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'];
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || 'https://jawbni-bot.github.io';
 const PER_IP_HOUR = parseInt(process.env.PER_IP_HOUR || '150', 10);
 const GLOBAL_DAY = parseInt(process.env.GLOBAL_DAY || '600', 10);
@@ -51,6 +55,71 @@ function send(res, status, obj) {
   res.end(body);
 }
 
+function toOpenAI(parsed) {
+  var msgs = [];
+  if (parsed.systemInstruction && parsed.systemInstruction.parts) {
+    msgs.push({ role: 'system', content: parsed.systemInstruction.parts.map(function (x) { return x.text || ''; }).join('\n') });
+  }
+  (parsed.contents || []).forEach(function (c) {
+    var text = (c.parts || []).map(function (x) { return x.text || ''; }).join('\n');
+    msgs.push({ role: c.role === 'model' ? 'assistant' : 'user', content: text });
+  });
+  var maxTokens = (parsed.generationConfig && parsed.generationConfig.maxOutputTokens) || 800;
+  return { messages: msgs, max_tokens: maxTokens };
+}
+
+function toGemini(text) {
+  return JSON.stringify({ candidates: [{ content: { parts: [{ text: text }] }, finishReason: 'STOP' }] });
+}
+
+function openaiCall(hostname, path, key, model, parsed, cb) {
+  var conv = toOpenAI(parsed);
+  var payload = JSON.stringify({ model: model, messages: conv.messages, max_tokens: conv.max_tokens });
+  var req2 = https.request({
+    hostname: hostname, path: path, method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), 'Authorization': 'Bearer ' + key },
+    timeout: 60000
+  }, function (up) {
+    var out = [];
+    up.on('data', function (d) { out.push(d); });
+    up.on('end', function () {
+      var raw = Buffer.concat(out).toString('utf8');
+      var status = up.statusCode || 502;
+      if (status !== 200) { cb(status, null); return; }
+      try {
+        var j = JSON.parse(raw);
+        var txt = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '';
+        if (!txt) { cb(502, null); return; }
+        cb(200, toGemini(txt));
+      } catch (e) { cb(502, null); }
+    });
+  });
+  req2.on('timeout', function () { req2.destroy(new Error('timeout')); });
+  req2.on('error', function () { cb(502, null); });
+  req2.write(payload);
+  req2.end();
+}
+
+function fallback(parsed, cb) {
+  var ors = OR_MODELS.slice();
+  var grs = GROQ_MODELS.slice();
+  function tryOR() {
+    if (!OR_KEY || !ors.length) { tryGroq(); return; }
+    openaiCall('openrouter.ai', '/api/v1/chat/completions', OR_KEY, ors.shift(), parsed, function (st, body) {
+      if (st === 200) { cb(200, body, 'openrouter'); return; }
+      tryOR();
+    });
+  }
+  function tryGroq() {
+    if (!GROQ_KEY || !grs.length) { cb(503, JSON.stringify({ error: 'all providers busy' }), 'none'); return; }
+    openaiCall('api.groq.com', '/openai/v1/chat/completions', GROQ_KEY, grs.shift(), parsed, function (st, body) {
+      if (st === 200) { cb(200, body, 'groq'); return; }
+      tryGroq();
+    });
+  }
+  tryOR();
+}
+
 const server = http.createServer((req, res) => {
   const origin = req.headers.origin;
   const allowed = corsHeaders(res, origin);
@@ -58,7 +127,7 @@ const server = http.createServer((req, res) => {
   if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
   if (req.method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('ok');
+    res.end('ok gemini=' + (KEY ? '1' : '0') + ' openrouter=' + (OR_KEY ? '1' : '0') + ' groq=' + (GROQ_KEY ? '1' : '0'));
     return;
   }
   if (req.method !== 'POST' || !req.url.startsWith('/gen')) { send(res, 404, { error: 'not found' }); return; }
@@ -104,12 +173,25 @@ const server = http.createServer((req, res) => {
       up.on('data', (d) => out.push(d));
       up.on('end', () => {
         const text = Buffer.concat(out).toString('utf8');
-        res.writeHead(up.statusCode || 502, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(text);
+        const code = up.statusCode || 502;
+        if (code === 200) {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Provider': 'gemini' });
+          res.end(text);
+          return;
+        }
+        fallback(parsed, (st, body, provider) => {
+          res.writeHead(st, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Provider': provider });
+          res.end(body);
+        });
       });
     });
     upstream.on('timeout', () => { upstream.destroy(new Error('timeout')); });
-    upstream.on('error', (e) => { send(res, 502, { error: 'upstream: ' + e.message }); });
+    upstream.on('error', () => {
+      fallback(parsed, (st, body, provider) => {
+        res.writeHead(st, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Provider': provider });
+        res.end(body);
+      });
+    });
     upstream.write(payload);
     upstream.end();
   });
