@@ -60,9 +60,15 @@ function toOpenAI(parsed) {
   if (parsed.systemInstruction && parsed.systemInstruction.parts) {
     msgs.push({ role: 'system', content: parsed.systemInstruction.parts.map(function (x) { return x.text || ''; }).join('\n') });
   }
-  (parsed.contents || []).forEach(function (c) {
+  var hasImage = typeof parsed.image === 'string' && parsed.image.indexOf('data:image/') === 0;
+  (parsed.contents || []).forEach(function (c, idx) {
     var text = (c.parts || []).map(function (x) { return x.text || ''; }).join('\n');
-    msgs.push({ role: c.role === 'model' ? 'assistant' : 'user', content: text });
+    var isLastUser = c.role !== 'model' && idx === (parsed.contents || []).length - 1;
+    if (hasImage && isLastUser) {
+      msgs.push({ role: 'user', content: [{ type: 'text', text: text }, { type: 'image_url', image_url: { url: parsed.image } }] });
+    } else {
+      msgs.push({ role: c.role === 'model' ? 'assistant' : 'user', content: text });
+    }
   });
   var maxTokens = (parsed.generationConfig && parsed.generationConfig.maxOutputTokens) || 800;
   return { messages: msgs, max_tokens: maxTokens };
@@ -130,6 +136,45 @@ const server = http.createServer((req, res) => {
     res.end('ok gemini=' + (KEY ? '1' : '0') + ' openrouter=' + (OR_KEY ? '1' : '0') + ' groq=' + (GROQ_KEY ? '1' : '0'));
     return;
   }
+  if (req.method === 'POST' && req.url.startsWith('/transcribe')) {
+    if (!allowed) { send(res, 403, { error: 'origin not allowed' }); return; }
+    if (!GROQ_KEY) { send(res, 503, { error: 'no transcription provider' }); return; }
+    var gateT = rateOk(ipOf(req));
+    if (!gateT.ok) { send(res, 429, { error: 'too many requests from this address', proxyLimit: true }); return; }
+    var sizeT = 0, chunksT = [];
+    req.on('data', function (c) { sizeT += c.length; if (sizeT > 8 * 1024 * 1024) { req.destroy(); return; } chunksT.push(c); });
+    req.on('end', function () {
+      var payload;
+      try { payload = JSON.parse(Buffer.concat(chunksT).toString('utf8')); } catch (e) { send(res, 400, { error: 'bad json' }); return; }
+      if (!payload.audio) { send(res, 400, { error: 'no audio' }); return; }
+      var audioBuf = Buffer.from(payload.audio, 'base64');
+      var mime = payload.mime || 'audio/webm';
+      var ext = mime.indexOf('mp4') > -1 ? 'mp4' : (mime.indexOf('mpeg') > -1 ? 'mp3' : (mime.indexOf('wav') > -1 ? 'wav' : 'webm'));
+      var boundary = '----csproxy' + Date.now();
+      var pre = Buffer.from('--' + boundary + '\r\nContent-Disposition: form-data; name="model"\r\n\r\nwhisper-large-v3-turbo\r\n--' + boundary + '\r\nContent-Disposition: form-data; name="language"\r\n\r\nar\r\n--' + boundary + '\r\nContent-Disposition: form-data; name="file"; filename="voice.' + ext + '"\r\nContent-Type: ' + mime + '\r\n\r\n');
+      var post = Buffer.from('\r\n--' + boundary + '--\r\n');
+      var bodyBuf = Buffer.concat([pre, audioBuf, post]);
+      var up = https.request({
+        hostname: 'api.groq.com', path: '/openai/v1/audio/transcriptions', method: 'POST',
+        headers: { 'Authorization': 'Bearer ' + GROQ_KEY, 'Content-Type': 'multipart/form-data; boundary=' + boundary, 'Content-Length': bodyBuf.length },
+        timeout: 60000
+      }, function (r2) {
+        var out2 = [];
+        r2.on('data', function (d) { out2.push(d); });
+        r2.on('end', function () {
+          var t2 = Buffer.concat(out2).toString('utf8');
+          var code2 = r2.statusCode || 502;
+          res.writeHead(code2, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(t2);
+        });
+      });
+      up.on('timeout', function () { up.destroy(new Error('timeout')); });
+      up.on('error', function () { send(res, 502, { error: 'transcription failed' }); });
+      up.write(bodyBuf);
+      up.end();
+    });
+    return;
+  }
   if (req.method !== 'POST' || !req.url.startsWith('/gen')) { send(res, 404, { error: 'not found' }); return; }
   if (!allowed) { send(res, 403, { error: 'origin not allowed' }); return; }
   if (!KEY) { send(res, 500, { error: 'server has no key configured' }); return; }
@@ -158,7 +203,16 @@ const server = http.createServer((req, res) => {
     delete parsed.key;
 
     function geminiCall(done) {
-      const payload = JSON.stringify(parsed);
+      const gbody = JSON.parse(JSON.stringify(parsed));
+      if (typeof gbody.image === 'string' && gbody.image.indexOf('data:image/') === 0 && gbody.contents && gbody.contents.length) {
+        var mm = gbody.image.match(/^data:([^;]+);base64,(.*)$/);
+        if (mm) {
+          var last = gbody.contents[gbody.contents.length - 1];
+          last.parts = (last.parts || []).concat([{ inline_data: { mime_type: mm[1], data: mm[2] } }]);
+        }
+      }
+      delete gbody.image;
+      const payload = JSON.stringify(gbody);
       const upstream = https.request({
         hostname: 'generativelanguage.googleapis.com',
         path: '/v1beta/models/' + model + ':generateContent',
