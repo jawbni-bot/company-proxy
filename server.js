@@ -5,8 +5,8 @@ const https = require('https');
 
 const KEY = process.env.GEMINI_KEY || '';
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || 'https://jawbni-bot.github.io';
-const PER_IP_HOUR = parseInt(process.env.PER_IP_HOUR || '40', 10);
-const GLOBAL_DAY = parseInt(process.env.GLOBAL_DAY || '300', 10);
+const PER_IP_HOUR = parseInt(process.env.PER_IP_HOUR || '150', 10);
+const GLOBAL_DAY = parseInt(process.env.GLOBAL_DAY || '600', 10);
 const MAX_BODY = 200 * 1024;
 
 const hits = new Map();
@@ -71,7 +71,7 @@ const server = http.createServer((req, res) => {
   const ip = ipOf(req);
   const gate = rateOk(ip);
   if (!gate.ok) {
-    send(res, 429, { error: gate.reason === 'global' ? 'daily cap reached' : 'too many requests from this address' });
+    send(res, 429, { error: gate.reason === 'global' ? 'daily cap reached' : 'too many requests from this address', proxyLimit: true });
     return;
   }
 
